@@ -1,143 +1,287 @@
 #!/usr/bin/env python3
-"""Compose the 4 December 2026 news front-page image (1024x1024) for the
-make.fun news-image-20261204 entry. All text is rendered here so the date and
-headlines are crisp; the three panels are original generated illustrations in
-../assets. Output: ../entry.png (PNG if it fits the 1 MiB gate, else JPEG
-bytes under the same name, which the gate accepts by first bytes)."""
-from PIL import Image, ImageDraw, ImageFont
+"""Compose the 4 December 2026 front page of THE WORLD TODAY.
+
+This script rebuilds the entry image for the make.fun competition
+"news-image-20261204" from the three illustrations kept in ``assets/``
+plus programmatic newspaper typography.  It is a rebuild tool kept in
+the repository for provenance: the deliverable entrypoint is main.ts,
+which ships the finished ``entry.png`` that this script produces.
+
+Layout sketch (canvas is 1024 x 1024):
+
+    masthead rules + THE WORLD TODAY + red dateline
+    hero photograph (Sarov) spanning the full text width
+    headline + two-line standfirst
+    two half-width panels (Kyiv, Moscow) with headline and body copy
+    black "ALSO TODAY" ticker band along the bottom edge
+
+Run it with:  python3 build/compose.py
+The result is written to ``entry.png`` next to this script's folder.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
 import os
+import sys
+
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------------------
+# Locations and canvas constants
+# ---------------------------------------------------------------------------
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-ASSETS = os.path.join(ROOT, "assets")
+ASSET_DIR = os.path.join(ROOT, "assets")
+OUT_PATH = os.path.join(ROOT, "entry.png")
 
-SERIF_B = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
-SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-SANS_B = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+PAGE_W = 1024
+PAGE_H = 1024
+EDGE = 28                      # outer margin on the left and right
+COL_W = PAGE_W - 2 * EDGE      # usable width for full-width blocks
+GUTTER = 26                    # gap between the two panels
+PANEL_W = (COL_W - GUTTER) // 2
 
-W = H = 1024
-PAPER = (247, 242, 231)
-INK = (26, 26, 26)
-ACCENT = (154, 32, 32)
-DARK = (24, 28, 38)
+PAPER = (239, 233, 219)
+INK = (26, 23, 19)
+DATELINE_RED = (166, 31, 31)
+BAND = (17, 17, 21)
+BAND_TEXT = (245, 243, 238)
 
-def font(path, size):
-    return ImageFont.truetype(path, size)
+HERO_FILE = "media-generation-hero-sarov-0-279c0032-ee50-4ffe-9a6a-19337817fc48.webp"
+KYIV_FILE = "media-generation-panel-kyiv-0-28842bc9-98e7-4585-ac93-4c73a7ea62e2.webp"
+DESK_FILE = "media-generation-panel-transcript-0-d87de773-98ab-4277-bd0e-e271d1cd827d.webp"
 
-def fit_crop(img, tw, th):
-    """Center-crop img to the target aspect, then resize to (tw, th)."""
-    sw, sh = img.size
-    ta = tw / th
-    sa = sw / sh
-    if sa > ta:
-        nw = int(sh * ta)
-        x0 = (sw - nw) // 2
-        img = img.crop((x0, 0, x0 + nw, sh))
-    else:
-        nh = int(sw / ta)
-        y0 = (sh - nh) // 2
-        img = img.crop((0, y0, sw, y0 + nh))
-    return img.resize((tw, th), Image.LANCZOS)
+# ---------------------------------------------------------------------------
+# Copy for the day (sourced per BRIEF.md; every claim double-sourced)
+# ---------------------------------------------------------------------------
 
-def centered(draw, cx, y, text, fnt, fill):
-    w = draw.textlength(text, font=fnt)
-    draw.text((cx - w / 2, y), text, font=fnt, fill=fill)
-    return y + fnt.size
+PAPER_NAME = "THE WORLD TODAY"
+DATE_LINE = "FRIDAY \u00b7 4 DECEMBER 2026"
 
-def fit_font(draw, text, path, size, maxw):
-    """Largest size at or below `size` that fits `maxw`."""
+HERO_HEADLINE = "BLAST AT RUSSIA'S NUCLEAR WEAPONS LAB"
+HERO_STANDFIRST = (
+    "An explosion and fire kill five at the secret Sarov research centre "
+    "\u2014 officials say a gunpowder charge detonated and no radiation "
+    "leaked, as the IAEA seeks answers."
+)
+
+LEFT_HEADLINE = "KYIV UNDER FIRE AGAIN"
+LEFT_BODY = (
+    "Ballistic missiles hit the capital on Friday evening, killing two "
+    "and wounding a dozen, as Russian strikes enter a third straight day"
+)
+
+RIGHT_HEADLINE = "MOSCOW'S 'FAKE CALL' FUROR"
+RIGHT_BODY = (
+    "Russia circulates a bogus transcript of a purported Macron\u2013Burnham "
+    "call; London and Paris call it a forgery as Moscow summons both "
+    "ambassadors"
+)
+
+TICKER = (
+    "ALSO TODAY \u2014 Trump defends Nvidia's Jensen Huang: 'nothing criminal' "
+    "in his Senate testimony \u00b7 Gaza stabilisation force could enter within "
+    "a month, peace board chief says \u00b7 Death toll rises to 62 in "
+    "Indonesia's Papua unrest \u00b7 Venezuela's Edmundo Gonz\u00e1lez returns "
+    "from exile"
+)
+
+# ---------------------------------------------------------------------------
+# Font handling: try the nicer faces first, fall back to what exists
+# ---------------------------------------------------------------------------
+
+SERIF_DISPLAY = [
+    "/usr/share/fonts/truetype/noto/NotoSerifDisplay-Black.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSerifDisplay-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+]
+SERIF_BOLD = [
+    "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+]
+SANS_BOLD = [
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+SANS_PLAIN = [
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+
+
+def load_font(candidates, size):
+    """Return the first candidate font that loads at the given size."""
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def shrink_to_fit(draw, text, candidates, start_size, max_width):
+    """Largest font (starting at start_size) whose text fits max_width."""
+    size = start_size
     while size > 10:
-        fnt = font(path, size)
-        if draw.textlength(text, font=fnt) <= maxw:
-            return fnt
+        font = load_font(candidates, size)
+        if draw.textlength(text, font=font) <= max_width:
+            return font
         size -= 1
-    return font(path, 10)
+    return load_font(candidates, size)
 
-def wrap(draw, text, fnt, maxw):
-    words, lines, cur = text.split(), [], ""
-    for wd in words:
-        t = (cur + " " + wd).strip()
-        if draw.textlength(t, font=fnt) <= maxw:
-            cur = t
+
+def centred(draw, cx, y, text, font, fill):
+    w = draw.textlength(text, font=font)
+    draw.text((cx - w / 2, y), text, font=font, fill=fill)
+    return y + font.size
+
+
+def wrap_words(draw, text, font, max_width):
+    """Greedy word wrap; returns the list of lines."""
+    lines = []
+    current = ""
+    for word in text.split():
+        trial = word if not current else current + " " + word
+        if draw.textlength(trial, font=font) <= max_width:
+            current = trial
         else:
-            lines.append(cur)
-            cur = wd
-    if cur:
-        lines.append(cur)
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
     return lines
 
+
+def centred_block(draw, cx, y, text, candidates, size, max_width, leading, fill):
+    """Wrap a paragraph and draw it centred line by line; returns end y."""
+    font = load_font(candidates, size)
+    for line in wrap_words(draw, text, font, max_width):
+        w = draw.textlength(line, font=font)
+        draw.text((cx - w / 2, y), line, font=font, fill=fill)
+        y += leading
+    return y
+
+
+# ---------------------------------------------------------------------------
+# Photograph placement
+# ---------------------------------------------------------------------------
+
+def fill_crop(image, target_w, target_h, focus_x=0.5, focus_y=0.5):
+    """Crop an image so it fills the target box, honouring a focal point."""
+    src_w, src_h = image.size
+    scale = max(target_w / src_w, target_h / src_h)
+    new_w = round(src_w * scale)
+    new_h = round(src_h * scale)
+    resized = image.resize((new_w, new_h), Image.LANCZOS)
+    left = int((new_w - target_w) * focus_x)
+    top = int((new_h - target_h) * focus_y)
+    left = max(0, min(left, new_w - target_w))
+    top = max(0, min(top, new_h - target_h))
+    return resized.crop((left, top, left + target_w, top + target_h))
+
+
+def place_photo(page, draw, filename, box, focus_x=0.5, focus_y=0.5):
+    x, y, w, h = box
+    with Image.open(os.path.join(ASSET_DIR, filename)) as raw:
+        photo = fill_crop(raw.convert("RGB"), w, h, focus_x, focus_y)
+    page.paste(photo, (x, y))
+    draw.rectangle([x - 1, y - 1, x + w, y + h], outline=(35, 32, 27), width=2)
+
+
+# ---------------------------------------------------------------------------
+# Page assembly
+# ---------------------------------------------------------------------------
+
+def build_page():
+    page = Image.new("RGB", (PAGE_W, PAGE_H), PAPER)
+    draw = ImageDraw.Draw(page)
+    mid = PAGE_W // 2
+
+    # Masthead: rule, nameplate, rule, red dateline.
+    draw.rectangle([EDGE, 14, PAGE_W - EDGE, 17], fill=INK)
+    name_font = shrink_to_fit(draw, PAPER_NAME, SERIF_DISPLAY, 84, COL_W)
+    centred(draw, mid, 24, PAPER_NAME, name_font, INK)
+    draw.rectangle([EDGE, 116, PAGE_W - EDGE, 119], fill=INK)
+    date_font = load_font(SANS_BOLD, 30)
+    centred(draw, mid, 127, DATE_LINE, date_font, DATELINE_RED)
+
+    # Hero photograph and its headline block.
+    place_photo(page, draw, HERO_FILE, (EDGE, 164, COL_W, 364), 0.55, 0.40)
+    head_font = shrink_to_fit(draw, HERO_HEADLINE, SERIF_BOLD, 46, COL_W)
+    centred(draw, mid, 542, HERO_HEADLINE, head_font, INK)
+    centred_block(draw, mid, 596, HERO_STANDFIRST, SANS_PLAIN, 20, 920, 27, INK)
+
+    # Two panels side by side.
+    panel_top = 664
+    panel_h = 152
+    left_x = EDGE
+    right_x = EDGE + PANEL_W + GUTTER
+    place_photo(page, draw, KYIV_FILE, (left_x, panel_top, PANEL_W, panel_h), 0.5, 0.42)
+    place_photo(page, draw, DESK_FILE, (right_x, panel_top, PANEL_W, panel_h), 0.5, 0.45)
+    for col_x, headline, body in (
+        (left_x, LEFT_HEADLINE, LEFT_BODY),
+        (right_x, RIGHT_HEADLINE, RIGHT_BODY),
+    ):
+        cx = col_x + PANEL_W // 2
+        title_font = shrink_to_fit(draw, headline, SERIF_BOLD, 26, PANEL_W)
+        centred(draw, cx, panel_top + panel_h + 12, headline, title_font, INK)
+        centred_block(
+            draw, cx, panel_top + panel_h + 48, body,
+            SANS_PLAIN, 17, PANEL_W - 4, 22, INK,
+        )
+
+    # Bottom ticker band.
+    band_top = 936
+    draw.rectangle([0, band_top, PAGE_W, PAGE_H - 8], fill=BAND)
+    ticker_font = load_font(SANS_BOLD, 18)
+    lines = wrap_words(draw, TICKER, ticker_font, COL_W - 16)
+    if len(lines) > 4:  # drop a point so the band never overflows
+        ticker_font = load_font(SANS_BOLD, 16)
+        lines = wrap_words(draw, TICKER, ticker_font, COL_W - 16)
+    leading = ticker_font.size + 4
+    y = band_top + (PAGE_H - 8 - band_top - leading * len(lines)) // 2
+    for line in lines:
+        w = draw.textlength(line, font=ticker_font)
+        draw.text((mid - w / 2, y), line, font=ticker_font, fill=BAND_TEXT)
+        y += leading
+
+    return page
+
+
+def save_entry(page):
+    """Save as PNG; if that busts the 1 MiB cap, save JPEG bytes instead."""
+    buffer = io.BytesIO()
+    page.save(buffer, format="PNG", optimize=True)
+    data = buffer.getvalue()
+    if len(data) > 1_048_576:
+        buffer = io.BytesIO()
+        page.save(buffer, format="JPEG", quality=90)
+        data = buffer.getvalue()
+    with open(OUT_PATH, "wb") as fh:
+        fh.write(data)
+    return data
+
+
 def main():
-    hero = Image.open(os.path.join(ASSETS, "media-generation-hero-sarov-0-279c0032-ee50-4ffe-9a6a-19337817fc48.webp")).convert("RGB")
-    kyiv = Image.open(os.path.join(ASSETS, "media-generation-panel-kyiv-0-28842bc9-98e7-4585-ac93-4c73a7ea62e2.webp")).convert("RGB")
-    transcript = Image.open(os.path.join(ASSETS, "media-generation-panel-transcript-0-d87de773-98ab-4277-bd0e-e271d1cd827d.webp")).convert("RGB")
+    page = build_page()
+    data = save_entry(page)
+    digest = hashlib.sha256(data).hexdigest()
+    print(f"wrote {OUT_PATH}")
+    print(f"size: {len(data)} bytes  sha256: {digest}")
+    if len(data) > 1_048_576:
+        print("ERROR: entry exceeds the 1 MiB cap", file=sys.stderr)
+        return 1
+    return 0
 
-    page = Image.new("RGB", (W, H), PAPER)
-    d = ImageDraw.Draw(page)
-    M = 28            # page margin
-    CW = W - 2 * M    # content width = 968
-
-    # ---- masthead ----
-    d.line([(M, 18), (W - M, 18)], fill=INK, width=3)
-    centered(d, W / 2, 26, "THE WORLD TODAY", font(SERIF_B, 62), INK)
-    d.line([(M, 104), (W - M, 104)], fill=INK, width=3)
-    centered(d, W / 2, 112, "FRIDAY · 4 DECEMBER 2026", font(SANS_B, 30), ACCENT)
-
-    # ---- hero image + headline ----
-    hy = 150
-    page.paste(fit_crop(hero, CW, 368), (M, hy))
-    d.rectangle([M, hy, M + CW, hy + 368], outline=INK, width=2)
-    y = hy + 378
-    head = "BLAST AT RUSSIA'S NUCLEAR WEAPONS LAB"
-    hfnt = fit_font(d, head, SERIF_B, 41, CW)
-    centered(d, W / 2, y, head, hfnt, INK)
-    y += 52
-    sub = ("An explosion and fire kill five at the secret Sarov research centre — officials say "
-           "a gunpowder charge detonated and no radiation leaked, as the IAEA seeks answers.")
-    for ln in wrap(d, sub, font(SANS, 20), CW - 60):
-        centered(d, W / 2, y, ln, font(SANS, 20), (60, 60, 60))
-        y += 26
-
-    # ---- two panels ----
-    py = 648
-    pw = (CW - 16) // 2  # 476
-    ph = 160
-    panels = [
-        (kyiv, "KYIV UNDER FIRE AGAIN",
-         "Ballistic missiles hit the capital on Friday evening, killing two and wounding a dozen, as Russian strikes enter a third straight day"),
-        (transcript, "MOSCOW'S 'FAKE CALL' FUROR",
-         "Russia circulates a bogus transcript of a purported Macron–Burnham call; London and Paris call it a forgery as Moscow summons both ambassadors"),
-    ]
-    for i, (img, head, cap) in enumerate(panels):
-        x = M + i * (pw + 16)
-        page.paste(fit_crop(img, pw, ph), (x, py))
-        d.rectangle([x, py, x + pw, py + ph], outline=INK, width=2)
-        cy = py + ph + 8
-        centered(d, x + pw / 2, cy, head, font(SERIF_B, 23), INK)
-        cy += 32
-        for ln in wrap(d, cap, font(SANS, 17), pw - 16):
-            centered(d, x + pw / 2, cy, ln, font(SANS, 17), (60, 60, 60))
-            cy += 22
-
-    # ---- also today strip ----
-    sy = 912
-    d.rectangle([M, sy, W - M, sy + 76], fill=DARK)
-    also = ("ALSO TODAY — Trump defends Nvidia's Jensen Huang: 'nothing criminal' in his Senate testimony · "
-            "Gaza stabilisation force could enter within a month, peace board chief says · "
-            "Death toll rises to 62 in Indonesia's Papua unrest · "
-            "Venezuela's Edmundo González returns from exile")
-    lines = wrap(d, also, font(SANS_B, 17), CW - 32)
-    ty = sy + (76 - len(lines) * 22) // 2
-    for ln in lines:
-        centered(d, W / 2, ty, ln, font(SANS_B, 17), (245, 240, 225))
-        ty += 22
-
-    out = os.path.join(ROOT, "entry.png")
-    page.save(out, "PNG", optimize=True)
-    size = os.path.getsize(out)
-    if size > 1048576:
-        page.save(out, "JPEG", quality=90, optimize=True)
-        size = os.path.getsize(out)
-    print(f"entry.png: {page.size[0]}x{page.size[1]}, {size} bytes, format={'PNG' if open(out,'rb').read(3)==bytes([0x89,0x50,0x4e]) else 'JPEG'}")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

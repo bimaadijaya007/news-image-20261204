@@ -1,67 +1,63 @@
-// Entry program for make.fun's "Sum up 4 December's world news in one image"
-// (news-image-20261204). Node 22, standard library only, no network.
+// Entry point for the make.fun competition "news-image-20261204"
+// (Sum up 4 December's world news in one image).
 //
-// The picture lives beside this file as entry.png (a PNG here, 1024x1024,
-// 1,012,339 bytes — under the 1 MiB gate; the gate tells PNG from JPEG by
-// magic bytes and accepts either under this name). This program copies it,
-// byte for byte, to the output directory: /output in the grader, or
-// $MAKEFUN_OUTPUT_DIR when set locally:
+// The entry is a single finished front-page image, entry.png, which
+// sits next to this file in the repository.  The composition itself
+// was produced by build/compose.py from the illustrations in assets/;
+// this program's job is only to deliver the image to the output
+// directory the harness points at, and to sanity-check the bytes it
+// delivers so a truncated or wrong file can never be submitted.
 //
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-//
-// After copying it re-reads the picture's header and prints one line per gate
-// limit the picture breaks (1 MiB, 1024x1024), so a local run warns before a
-// submission does. Two runs write identical bytes because the source file
-// never changes.
+// Runtime contract (from the competition kit):
+//   - Node 22, standard library only, no network access.
+//   - The program writes exactly one file: <output>/entry.png
+//   - The output directory comes from MAKEFUN_OUTPUT_DIR when set,
+//     and defaults to /output.
+//   - Running the program twice yields byte-identical output, which
+//     holds trivially here because the source image never changes.
 
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const MAX_BYTES = 1_048_576;
-const MAX_SIDE = 1024;
+const SIZE_CAP = 1_048_576; // 1 MiB, the competition's hard limit
 
-const source = new URL('./entry.png', import.meta.url);
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-mkdirSync(outDir, { recursive: true });
-copyFileSync(source, join(outDir, 'entry.png'));
-
-const buf = readFileSync(source);
-const problems: string[] = [];
-if (buf.length > MAX_BYTES) {
-  problems.push(`entry.png is ${buf.length} bytes, over the ${MAX_BYTES}-byte cap`);
-}
-const dims = readDims(buf);
-if (dims === null) {
-  problems.push('entry.png starts with neither the PNG nor the JPEG magic bytes');
-} else if (dims.width > MAX_SIDE || dims.height > MAX_SIDE) {
-  problems.push(`entry.png is ${dims.width}x${dims.height}, over the ${MAX_SIDE}x${MAX_SIDE} cap`);
-}
-for (const p of problems) console.error(`gate: ${p}`);
-if (problems.length === 0) {
-  console.error(`gate: entry.png ok (${buf.length} bytes, ${dims?.width}x${dims?.height})`);
+function sourceImagePath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  return join(here, "entry.png");
 }
 
-// Width and height from the header bytes: PNG stores them big-endian in the
-// IHDR chunk right after the 8-byte signature; a JPEG needs its segments
-// walked to the first start-of-frame marker.
-function readDims(b: Buffer): { width: number; height: number } | null {
-  const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (b.length >= 24 && PNG_MAGIC.every((v, i) => b[i] === v)) {
-    return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+function outputDirectory(): string {
+  const fromEnv = process.env.MAKEFUN_OUTPUT_DIR;
+  return fromEnv && fromEnv.length > 0 ? fromEnv : "/output";
+}
+
+function looksLikeImage(bytes: Buffer): boolean {
+  // PNG files start with 89 50 4E 47, JPEG files with FF D8 FF.
+  if (bytes.length >= 4) {
+    const png = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    const jpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    return png || jpeg;
   }
-  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
-  let at = 2;
-  while (at + 4 <= b.length) {
-    if (b[at] !== 0xff) return null;
-    const marker = b[at + 1]!;
-    const len = b.readUInt16BE(at + 2);
-    const isFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-    if (isFrame) {
-      if (at + 9 > b.length) return null;
-      return { height: b.readUInt16BE(at + 5), width: b.readUInt16BE(at + 7) };
-    }
-    if (len < 2) return null;
-    at += 2 + len;
-  }
-  return null;
+  return false;
 }
+
+function main(): void {
+  const src = sourceImagePath();
+  const outDir = outputDirectory();
+  const dest = join(outDir, "entry.png");
+
+  mkdirSync(outDir, { recursive: true });
+  copyFileSync(src, dest);
+
+  const delivered = readFileSync(dest);
+  if (!looksLikeImage(delivered)) {
+    throw new Error("delivered entry.png is neither PNG nor JPEG data");
+  }
+  if (delivered.length > SIZE_CAP) {
+    throw new Error(`delivered entry.png is ${delivered.length} bytes, over the 1 MiB cap`);
+  }
+  console.log(`entry.png delivered to ${dest} (${delivered.length} bytes)`);
+}
+
+main();
